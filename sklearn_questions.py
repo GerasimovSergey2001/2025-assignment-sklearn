@@ -48,6 +48,7 @@ from sklearn.metrics.pairwise import pairwise_distances
 
 to compute distances between 2 sets of samples.
 """
+
 import numpy as np
 import pandas as pd
 
@@ -59,6 +60,7 @@ from sklearn.model_selection import BaseCrossValidator
 from sklearn.utils.validation import check_is_fitted
 from sklearn.utils.validation import validate_data
 from sklearn.metrics.pairwise import pairwise_distances
+from sklearn.utils.multiclass import check_classification_targets
 
 
 class KNearestNeighbors(ClassifierMixin, BaseEstimator):
@@ -82,6 +84,12 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         self : instance of KNearestNeighbors
             The current instance of the classifier
         """
+        X, y = validate_data(self, X, y)
+        check_classification_targets(y)
+        self.classes_ = np.unique(y)
+
+        self.X_train_ = X
+        self.y_train_ = y
         return self
 
     def predict(self, X):
@@ -97,8 +105,22 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         y : ndarray, shape (n_test_samples,)
             Predicted class labels for each test data sample.
         """
-        y_pred = np.zeros(X.shape[0])
-        return y_pred
+        check_is_fitted(self)
+        X = validate_data(self, X, reset=False)
+
+        dists = pairwise_distances(X, self.X_train_)
+
+        knn_indices = np.argsort(dists, axis=1)[:, : self.n_neighbors]
+
+        knn_labels = self.y_train_[knn_indices]
+
+        y_pred = []
+        for labels in knn_labels:
+            unique_vals, counts = np.unique(labels, return_counts=True)
+            winning_label = unique_vals[np.argmax(counts)]
+            y_pred.append(winning_label)
+
+        return np.array(y_pred)
 
     def score(self, X, y):
         """Calculate the score of the prediction.
@@ -115,7 +137,8 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         score : float
             Accuracy of the model computed for the (X, y) pairs.
         """
-        return 0.
+        y_pred = self.predict(X)
+        return np.mean(y_pred == y)
 
 
 class MonthlySplit(BaseCrossValidator):
@@ -134,8 +157,30 @@ class MonthlySplit(BaseCrossValidator):
         To use the index as column just set `time_col` to `'index'`.
     """
 
-    def __init__(self, time_col='index'):  # noqa: D107
+    def __init__(self, time_col="index"):  # noqa: D107
         self.time_col = time_col
+
+    def __repr__(self):
+        return f"MonthlySplit(time_col='{self.time_col}')"
+
+    def _get_time_series(self, X):
+        """Helper to extract and validate the time series data."""
+        if self.time_col == "index":
+            if hasattr(X, "index"):
+                times = X.index
+            else:
+                raise ValueError("Input X has no index.")
+        else:
+            try:
+                times = X[self.time_col]
+            except (KeyError, TypeError):
+                raise ValueError(f"Column '{self.time_col}' not found in X.")
+
+        times = pd.Series(times)
+        if not pd.api.types.is_datetime64_any_dtype(times):
+            raise ValueError("The time column must be of datetime type.")
+
+        return times
 
     def get_n_splits(self, X, y=None, groups=None):
         """Return the number of splitting iterations in the cross-validator.
@@ -155,7 +200,10 @@ class MonthlySplit(BaseCrossValidator):
         n_splits : int
             The number of splits.
         """
-        return 0
+        times = self._get_time_series(X)
+        unique_months = times.dt.to_period("M").unique()
+        n_months = len(unique_months)
+        return max(0, n_months - 1)
 
     def split(self, X, y, groups=None):
         """Generate indices to split data into training and test set.
@@ -178,11 +226,19 @@ class MonthlySplit(BaseCrossValidator):
             The testing set indices for that split.
         """
 
-        n_samples = X.shape[0]
+        times = self._get_time_series(X)
+
+        periods = times.dt.to_period("M")
+
+        unique_periods = np.sort(periods.unique())
+
         n_splits = self.get_n_splits(X, y, groups)
+
         for i in range(n_splits):
-            idx_train = range(n_samples)
-            idx_test = range(n_samples)
-            yield (
-                idx_train, idx_test
-            )
+            train_period = unique_periods[i]
+            test_period = unique_periods[i + 1]
+
+            idx_train = np.flatnonzero(periods == train_period)
+            idx_test = np.flatnonzero(periods == test_period)
+
+            yield idx_train, idx_test
